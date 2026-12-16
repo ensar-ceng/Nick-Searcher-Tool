@@ -1,156 +1,143 @@
-import requests
+"""NickHunter - OSINT username enumeration with control-username verification."""
+
 import argparse
+import json
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import requests
+
+DEFAULT_SITES_FILE = Path(__file__).with_name("sites.json")
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+}
+
+FOUND = "found"
+NOT_FOUND = "not_found"
+UNRELIABLE = "unreliable"  # site answers 200 even for users that do not exist
+UNEXPECTED = "unexpected"
+ERROR = "error"
+
+
+def load_sites(path=DEFAULT_SITES_FILE):
+    with open(path, "r", encoding="utf-8") as f:
+        sites = json.load(f)
+    for name, url in sites.items():
+        if "{}" not in url:
+            raise ValueError(f"URL for {name} has no '{{}}' placeholder: {url}")
+    return sites
+
+
+def classify(target_status, control_status):
+    """Decide what a pair of HTTP status codes means."""
+    if target_status == 200 and control_status == 404:
+        return FOUND
+    if target_status == 200 and control_status == 200:
+        return UNRELIABLE
+    if target_status == 404:
+        return NOT_FOUND
+    return UNEXPECTED
+
 
 class NickHunter:
-    def __init__(self, username, show_only_positive=False, chosen_site=None):
-        self.headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3"}
+    def __init__(self, username, sites, show_only_positive=False, timeout=10, threads=10):
         self.username = username
+        self.sites = sites
         self.show_only_positive = show_only_positive
-        self.chosen_site = chosen_site
-        self.found_accounts = []
-        self.sites = {
-            "GitHub": "https://github.com/{}",
-            "GitLab": "https://gitlab.com/{}",
-            "Bitbucket": "https://bitbucket.org/{}",
-            "Codeberg": "https://codeberg.org/{}",
-            "SourceForge": "https://sourceforge.net/u/{}/",
-            "Dev.to": "https://dev.to/{}",
-            "Hashnode": "https://hashnode.com/@{}",
-            "CodePen": "https://codepen.io/{}",
-            "Replit": "https://replit.com/@{}",
-            "Kaggle": "https://www.kaggle.com/{}",
-            "Hugging Face": "https://huggingface.co/{}",
-            "PyPI": "https://pypi.org/user/{}/",
-            "npm": "https://www.npmjs.com/~{}",
-            "Instagram": "https://www.instagram.com/{}",
+        self.timeout = timeout
+        self.threads = threads
+        # A fresh random control name each run, so sites cannot special-case it.
+        self.control_username = f"nx{uuid.uuid4().hex[:16]}"
+        self.results = {}
 
-            "Steam": "https://steamcommunity.com/id/{}",
-            "Twitch": "https://www.twitch.tv/{}",
-            "Chess.com": "https://www.chess.com/member/{}",
-            "Lichess": "https://lichess.org/@/{}",
-            "Roblox": "https://www.roblox.com/users/profile?username={}",
-            "Speedrun.com": "https://www.speedrun.com/users/{}",
-            "Modrinth": "https://modrinth.com/user/{}",
-            "CurseForge": "https://www.curseforge.com/members/{}",
-            "Itch.io": "https://{}.itch.io/",
-            "FACEIT": "https://www.faceit.com/en/players/{}",
-
-            "Reddit": "https://www.reddit.com/user/{}",
-            "Bluesky": "https://bsky.app/profile/{}",
-            "Threads": "https://www.threads.net/@{}",
-            "Tumblr": "https://{}.tumblr.com/",
-            "Quora": "https://www.quora.com/profile/{}",
-            "Medium": "https://medium.com/@{}",
-            "Substack": "https://{}.substack.com/",
-            "Linktree": "https://linktr.ee/{}",
-            "About.me": "https://about.me/{}",
-            "Keybase": "https://keybase.io/{}",
-            "Gravatar": "https://gravatar.com/{}",
-            "Patreon": "https://www.patreon.com/{}",
-            "Ko-fi": "https://ko-fi.com/{}",
-            "Buy Me a Coffee": "https://www.buymeacoffee.com/{}",
-
-            "YouTube": "https://www.youtube.com/@{}",
-            "Dailymotion": "https://www.dailymotion.com/{}",
-            "Vimeo": "https://vimeo.com/{}",
-            "Kick": "https://kick.com/{}",
-            "Rumble": "https://rumble.com/user/{}",
-
-            "SoundCloud": "https://soundcloud.com/{}",
-            "Bandcamp": "https://{}.bandcamp.com/",
-            "Mixcloud": "https://www.mixcloud.com/{}/",
-            "Last.fm": "https://www.last.fm/user/{}",
-            "Audiomack": "https://audiomack.com/{}",
-            "Genius": "https://genius.com/{}",
-            "Discogs": "https://www.discogs.com/user/{}",
-
-            "DeviantArt": "https://www.deviantart.com/{}",
-            "Behance": "https://www.behance.net/{}",
-            "Dribbble": "https://dribbble.com/{}",
-            "ArtStation": "https://www.artstation.com/{}",
-            "Pixiv": "https://www.pixiv.net/en/users/{}",
-            "Flickr": "https://www.flickr.com/people/{}",
-            "500px": "https://500px.com/p/{}",
-            "Unsplash": "https://unsplash.com/@{}",
-            "Pexels": "https://www.pexels.com/@{}",
-            "Cara": "https://cara.app/{}",
-
-            "Wattpad": "https://www.wattpad.com/user/{}",
-            "Archive of Our Own": "https://archiveofourown.org/users/{}",
-            "FanFiction": "https://www.fanfiction.net/u/{}",
-            "Goodreads": "https://www.goodreads.com/user/show/{}",
-            "BookWyrm": "https://bookwyrm.social/user/{}",
-
-            "LinkedIn": "https://www.linkedin.com/in/{}",
-            "ORCID": "https://orcid.org/{}",
-            "ResearchGate": "https://www.researchgate.net/profile/{}",
-            "Academia.edu": "https://independent.academia.edu/{}",
-
-            "Strava": "https://www.strava.com/athletes/{}",
-            "Garmin Connect": "https://connect.garmin.com/modern/profile/{}",
-            "MyFitnessPal": "https://www.myfitnesspal.com/profile/{}"
-        }
-
-    def check_single_username(self, site , url):
-
-        control_username = "x_y_z_qwerty_999_nonexistent_user"
-
-        target_url = url.format(self.username)
-        control_url = url.format(control_username)
-
+    def check_site(self, site, url):
         try:
-            control_response = requests.get(control_url, headers=self.headers, timeout=10)
-            target_response = requests.get(target_url, headers=self.headers, timeout=10)
+            control = requests.get(url.format(self.control_username), headers=HEADERS, timeout=self.timeout)
+            target = requests.get(url.format(self.username), headers=HEADERS, timeout=self.timeout)
+            status = classify(target.status_code, control.status_code)
+            detail = target.status_code
+        except requests.RequestException:
+            status, detail = ERROR, None
 
-            if target_response.status_code == 200 and control_response.status_code == 404:
-                print(f"[+] FOUND on {site}: {target_url}")
-                self.found_accounts.append((site, target_url))
+        self.results[site] = status
+        self._report(site, url.format(self.username), status, detail)
+        return status
 
-            elif not self.show_only_positive:
-                if target_response.status_code == 200 and control_response.status_code == 200:
-                    print(f"[-] Not Found (False Positive Detected): {site}")
-                elif target_response.status_code == 404:
-                    print(f"[-] Not Found: {site}")
-                else:
-                    print(f"[?] Unexpected Status (Code: {target_response.status_code}): {site}")
-
-        except requests.RequestException as e:
-            if not self.show_only_positive:
-                print(f"[x] Connection Error: {site}")
-
-    def search_all(self):
-        print(f"[*] Searching for username: {self.username}\n")
-        print(f"[*] Total sites to check : {len(self.sites)}\n")
-
-        if self.show_only_positive:
-             print("[*] Displaying only positive results (Clean Mode)...\n")
+    def _report(self, site, target_url, status, detail):
+        if status == FOUND:
+            print(f"[+] FOUND on {site}: {target_url}")
+        elif self.show_only_positive:
+            return
+        elif status == NOT_FOUND:
+            print(f"[-] Not found: {site}")
+        elif status == UNRELIABLE:
+            print(f"[~] Unreliable (site returns 200 for any name): {site}")
+        elif status == UNEXPECTED:
+            print(f"[?] Unexpected status {detail}: {site}")
         else:
-             print("[*] Displaying all logs (Including errors)...\n")
+            print(f"[x] Connection error: {site}")
 
-        if self.chosen_site:
-            if self.chosen_site in self.sites:
-                print(f"[*] Searching only on: {self.chosen_site}\n")
-                self.check_single_username(self.chosen_site, self.sites[self.chosen_site])
-            else:
-                print(f"[!] Specified site not found in registry: {self.chosen_site}")
+    def run(self, chosen_site=None):
+        if chosen_site:
+            matches = {k: v for k, v in self.sites.items() if k.lower() == chosen_site.lower()}
+            if not matches:
+                print(f"[!] Site not in registry: {chosen_site}")
+                return []
+            targets = matches
         else:
-               with ThreadPoolExecutor(max_workers=10) as executor:
-                    for site,url in self.sites.items():
-                        executor.submit(self.check_single_username, site ,url)
+            targets = self.sites
 
-        if self.found_accounts != []:
-            with open("found_accounts.txt", "w") as f:
-                for site, url in self.found_accounts:
-                    f.write(f"{site}: {url}\n")
-            print("\n[*] Scan complete. Results saved to 'found_accounts.txt'.")
+        print(f"[*] Searching for '{self.username}' on {len(targets)} site(s)\n")
+        with ThreadPoolExecutor(max_workers=self.threads) as executor:
+            list(executor.map(lambda item: self.check_site(*item), targets.items()))
+        return self.found_accounts()
+
+    def found_accounts(self):
+        return sorted(
+            (site, self.sites[site].format(self.username))
+            for site, status in self.results.items()
+            if status == FOUND
+        )
+
+
+def save_results(found, output):
+    with open(output, "w", encoding="utf-8") as f:
+        for site, url in found:
+            f.write(f"{site}: {url}\n")
+    print(f"\n[*] {len(found)} account(s) saved to '{output}'.")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="NickHunter - OSINT Username Enumeration Tool")
+    parser.add_argument("-u", "--username", required=True, help="Username to search for")
+    parser.add_argument("-c", "--chosen_site", help="Only check this site (case-insensitive)")
+    parser.add_argument("-p", "--positive", action="store_true", help="Show only positive results")
+    parser.add_argument("-o", "--output", default="found_accounts.txt", help="Output file for found accounts")
+    parser.add_argument("--sites", default=str(DEFAULT_SITES_FILE), help="JSON file of site URL templates")
+    parser.add_argument("--timeout", type=float, default=10, help="Request timeout in seconds")
+    parser.add_argument("--threads", type=int, default=10, help="Concurrent requests (default 10)")
+    parser.add_argument("--list-sites", action="store_true", help="List supported sites and exit")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    sites = load_sites(args.sites)
+
+    if args.list_sites:
+        print("\n".join(sorted(sites)))
+        return []
+
+    hunter = NickHunter(args.username, sites, args.positive, args.timeout, args.threads)
+    found = hunter.run(args.chosen_site)
+    if found:
+        save_results(found, args.output)
+    else:
+        print("\n[*] No accounts found.")
+    return found
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Nick Hunter - OSINT Username Enumeration Tool")
-    parser.add_argument("-u", "--username", help="Username to search for", required=True)
-    parser.add_argument("-c", "--chosen_site", help="Specific site to search (optional)", required=False)
-    parser.add_argument("-p", "--positive", help="Show only positive results (optional)", action="store_true")
-    args = parser.parse_args()
-
-    hunter = NickHunter(args.username, args.positive, args.chosen_site)
-    hunter.search_all()
+    main()
